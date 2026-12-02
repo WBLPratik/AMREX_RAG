@@ -2,7 +2,7 @@
 Run a set of AMReX questions with and without retrieval and save results.md.
 
 Run:  python run_benchmark.py
-      python run_benchmark.py --model qwen2.5-coder:7b --k 3 --runs 1
+      python run_benchmark.py --model qwen2.5-coder:7b --k 3 --runs 1 --amrex-src amrex/Src
 
 For every answer it also lists the AMReX headers that are #included but do
 not exist anywhere in amrex/Src (a sign the model invented them).
@@ -31,14 +31,20 @@ TASKS = [
 MODES = ["with retrieval", "no retrieval"]
 
 
-def header_names():
+def header_names(src_dir="amrex/Src"):
+    root = Path(src_dir)
+    if not root.exists():
+        return set()
     names = set()
-    for path in Path("amrex/Src").rglob("*.H"):
-        names.add(path.name)
+    for ext in ("*.H", "*.h", "*.hpp"):
+        for path in root.rglob(ext):
+            names.add(path.name)
     return names
 
 
 def missing_includes(answer, known):
+    if not known:
+        return []
     missing = []
     for name in re.findall(r'#\s*include\s*[<"]([^>"]+)[>"]', answer):
         base = name.split("/")[-1]
@@ -54,11 +60,13 @@ def main():
     ap.add_argument("--k", type=int, default=5)
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--out", default="results.md")
+    ap.add_argument("--amrex-src", default="amrex/Src")
     args = ap.parse_args()
 
-    known = header_names()
+    src_path = Path(args.amrex_src)
+    known = header_names(src_path)
     if not known:
-        print("WARNING: no headers found in amrex/Src - the include check will be empty")
+        print(f"WARNING: no headers found in {src_path.resolve()} - the include check will be empty")
     totals = {mode: [0, 0] for mode in MODES}  # runs, runs with an invented include
 
     with open(args.out, "w", encoding="utf-8") as out:
