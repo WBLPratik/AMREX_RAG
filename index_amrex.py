@@ -20,7 +20,7 @@ EMBED_MODEL = "nomic-embed-text"
 CHUNKS_FILE = "chunks.jsonl"
 DB_PATH = "chroma_db_amrex"
 COLLECTION = "amrex"
-AMREX_VERSION = "373a152"   # put the commit here, e.g. "a1b2c3d"
+AMREX_VERSION = "unknown"   # fallback only; chunk_amrex.py stores the real commit in each chunk
 BATCH = 16
 EMBED_CHARS = 2500           # only the start of a long chunk is embedded
 # -----------------------------------
@@ -85,6 +85,9 @@ def main():
                     "kind": c["kind"],
                     "start_line": c["start_line"],
                     "end_line": c["end_line"],
+                    "doc_type": c.get("doc_type", "source"),
+                    "module": c.get("module", "unknown"),
+                    "version": c.get("version", AMREX_VERSION),
                 }
                 for c in batch
             ],

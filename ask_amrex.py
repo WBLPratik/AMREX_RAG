@@ -10,6 +10,7 @@ Examples:
 Use it to get the baseline you compare against.
 """
 import argparse
+import re
 import sys
 
 import chromadb
@@ -26,8 +27,10 @@ SYSTEM = (
     "runs on CPU and GPU. When reference snippets are given, use the exact AMReX "
     "names and signatures from them. If a snippet shows an existing AMReX "
     "function that already does the job (for example MultiFab::Copy), call that "
-    "function instead of writing your own loop. Copy formulas from snippets "
-    "exactly and do not change them. Only #include headers that appear in the "
+    "function instead of writing your own loop. Copy a formula from a snippet "
+    "only if the snippet clearly matches the request; if no snippet matches, "
+    "say so and answer from general knowledge, clearly marked as such. "
+    "Only #include headers that appear in the "
     "snippets or that you are sure exist. If a part of your answer is not "
     "covered by the snippets, say that it comes from general knowledge. Give the "
     "code first, then at most three short sentences of explanation."
@@ -41,7 +44,7 @@ def retrieve(question, k):
     result = collection.query(query_embeddings=[vector], n_results=k * 6)
     hits, seen = [], set()
     for doc, meta, dist in zip(result["documents"][0], result["metadatas"][0], result["distances"][0]):
-        key = (meta["file"], meta["symbol"])
+        key = (meta["file"], re.sub(r"\s*\(part \d+/\d+\)$", "", meta["symbol"]))
         if key in seen:
             continue
         seen.add(key)
@@ -54,7 +57,7 @@ def retrieve(question, k):
 def build_user_message(question, hits):
     if not hits:
         return question
-    parts = ["REFERENCE SNIPPETS FROM THE AMREX SOURCE:"]
+    parts = ["REFERENCE SNIPPETS FROM THE AMREX SOURCE AND DOCUMENTATION:"]
     for number, hit in enumerate(hits, start=1):
         m = hit["meta"]
         parts.append(
