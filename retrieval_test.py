@@ -72,12 +72,26 @@ def rewrite(model, question):
         return question
 
 
+def is_hit(hit, expected):
+    """Source chunks: expected word in name or file. Docs chunks: word in the text."""
+    meta = hit["meta"]
+    if meta.get("doc_type") == "docs":
+        label = hit["text"].lower()
+    else:
+        label = (meta["symbol"] + " " + meta["file"]).lower()
+    return any(word.lower() in label for word in expected)
+
+
 def first_hit_rank(hits, expected):
     for rank, hit in enumerate(hits, start=1):
-        label = (hit["meta"]["symbol"] + " " + hit["meta"]["file"]).lower()
-        if any(word.lower() in label for word in expected):
+        if is_hit(hit, expected):
             return rank
     return None
+
+
+def short(hit):
+    m = hit["meta"]
+    return "%s | %s | %s" % (m.get("doc_type", "?"), m["symbol"], m["file"].split("/")[-1])
 
 
 def main():
@@ -89,6 +103,7 @@ def main():
     args = ap.parse_args()
 
     score = {mode: 0 for mode in MODES}
+    all_ranks = {mode: [] for mode in MODES}
     rows = []
     for number, (question, expected) in enumerate(QUESTIONS, start=1):
         rewritten = rewrite(args.model, question)
@@ -98,12 +113,17 @@ def main():
             "plain + rewritten": question + " " + rewritten,
         }
         ranks = {}
+        top = []
         for mode in MODES:
-            rank = first_hit_rank(retrieve(queries[mode], args.k), expected)
+            hits = retrieve(queries[mode], args.k)
+            if mode == "plain":
+                top = [short(h) for h in hits]
+            rank = first_hit_rank(hits, expected)
             ranks[mode] = rank
+            all_ranks[mode].append(rank)
             if rank is not None:
                 score[mode] += 1
-        rows.append((number, question, expected, rewritten, ranks))
+        rows.append((number, question, expected, rewritten, ranks, top))
         print("question %d/%d | plain %s | rewritten %s | both %s"
               % (number, len(QUESTIONS),
                  ranks["plain"] or "-", ranks["rewritten"] or "-", ranks["plain + rewritten"] or "-"))
@@ -111,18 +131,29 @@ def main():
     total = len(QUESTIONS)
     with open(args.out, "w", encoding="utf-8") as out:
         out.write("# Retrieval test (hit@%d)\n\nModel used to rewrite: %s\n\n" % (args.k, args.model))
-        out.write("## Summary\n\n| search | questions answered correctly in the top %d |\n|---|---|\n" % args.k)
+        out.write("## Summary\n\n| search | hit@1 | hit@3 | hit@%d | MRR |\n|---|---|---|---|---|\n" % args.k)
         for mode in MODES:
-            out.write("| %s | %d / %d |\n" % (mode, score[mode], total))
+            rs = all_ranks[mode]
+            h1 = sum(1 for r in rs if r is not None and r <= 1)
+            h3 = sum(1 for r in rs if r is not None and r <= 3)
+            h5 = sum(1 for r in rs if r is not None and r <= args.k)
+            mrr = sum(1.0 / r for r in rs if r is not None) / total
+            out.write("| %s | %d / %d | %d / %d | %d / %d | %.3f |\n" % (mode, h1, total, h3, total, h5, total, mrr))
         out.write("\n## Per question (number = position of the first correct result, - = not found)\n\n")
         out.write("| # | question | expected | plain | rewritten | both |\n|---|---|---|---|---|---|\n")
-        for number, question, expected, rewritten, ranks in rows:
+        for number, question, expected, rewritten, ranks, top in rows:
             out.write("| %d | %s | %s | %s | %s | %s |\n"
                       % (number, question, ", ".join(expected),
                          ranks["plain"] or "-", ranks["rewritten"] or "-", ranks["plain + rewritten"] or "-"))
         out.write("\n## Rewritten queries\n\n")
-        for number, question, expected, rewritten, ranks in rows:
+        for number, question, expected, rewritten, ranks, top in rows:
             out.write("%d. %s\n" % (number, rewritten))
+        out.write("\n## Top results for the plain query (doc_type | name | file)\n\n")
+        for number, question, expected, rewritten, ranks, top in rows:
+            out.write("%d. %s  (expected: %s)\n" % (number, question, ", ".join(expected)))
+            for rank, line in enumerate(top, start=1):
+                out.write("   %d. %s\n" % (rank, line))
+            out.write("\n")
 
     print()
     for mode in MODES:

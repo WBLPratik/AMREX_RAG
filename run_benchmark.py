@@ -1,56 +1,97 @@
 """
-Run a set of AMReX questions with and without retrieval and save results.md.
+Measure how often the search finds the right AMReX code (hit@5).
 
-Run:  python run_benchmark.py
-      python run_benchmark.py --model qwen2.5-coder:7b --k 3 --runs 1 --amrex-src amrex/Src
+For each of 15 questions it searches three ways:
+  plain             - the question as a beginner would type it
+  rewritten         - the question rewritten into AMReX words by the local model
+  plain + rewritten - both together
+A question counts as a hit if the name or file of one of the top 5 results
+contains one of the expected words.
 
-For every answer it also lists the AMReX headers that are #included but do
-not exist anywhere in amrex/Src (a sign the model invented them).
-It does NOT compile the code. Read the answers yourself.
+Run:  python retrieval_test.py
+      python retrieval_test.py --model qwen2.5-coder:7b
+Out:  retrieval_results.md
 """
 import argparse
-import re
 import sys
-import time
-from pathlib import Path
 
 import requests
 
-from ask_amrex import build_user_message, chat, retrieve
+from ask_amrex import retrieve
+from index_amrex import OLLAMA
 
-TASKS = [
-    "write a function that sets every cell of a MultiFab to i+j+k using amrex::ParallelFor",
-    "copy the contents of one MultiFab into another MultiFab",
-    "compute dst = a*x + b*y for three MultiFabs dst, x and y",
-    "write a 7-point finite-difference Laplacian kernel on an Array4 using amrex::ParallelFor",
-    "fill the ghost cells of a MultiFab with a Neumann (zero-gradient) boundary condition",
-    "solve a Poisson equation with the AMReX multigrid solver MLMG",
-    "convert this plain C++ loop to AMReX so it runs on CPU and GPU: for (int k=0;k<Nz;++k) for (int j=0;j<Ny;++j) for (int i=0;i<Nx;++i) arr[i][j][k] = i + j + k;",
+# (question, words that should appear in the name or file of a correct result)
+QUESTIONS = [
+    ("copy the contents of one MultiFab into another MultiFab", ["MultiFab::Copy"]),
+    ("compute dst = a*x + b*y for three MultiFabs", ["LinComb"]),
+    ("fill the ghost cells of a MultiFab with a Neumann zero-gradient boundary condition", ["FillDomainBoundary", "AMReX_BCUtil.H"]),
+    ("set every cell of a MultiFab to a constant value", ["setVal"]),
+    ("add one MultiFab to another", ["MultiFab::Add"]),
+    ("find the largest absolute value in a MultiFab", ["norm0"]),
+    ("sum all the values in a MultiFab", ["MultiFab::sum"]),
+    ("exchange ghost cell data between neighbouring boxes", ["FillBoundary"]),
+    ("copy data between two MultiFabs that have different box layouts", ["ParallelCopy"]),
+    ("read a number from the inputs file", ["ParmParse"]),
+    ("start up and shut down AMReX in main", ["Initialize", "Finalize"]),
+    ("write a plotfile of a MultiFab", ["Plotfile"]),
+    ("solve a Poisson equation with the multigrid solver", ["CellPoisson", "MLMG", "MLPoisson"]),
+    ("write a 7-point Laplacian on an Array4", ["laplacian"]),
+    ("convert a plain C++ triple loop into a loop that runs on CPU and GPU", ["ParallelFor"]),
 ]
 
-MODES = ["with retrieval", "no retrieval"]
+REWRITE_SYSTEM = (
+    "You turn a beginner's question into a short search query for the AMReX C++ "
+    "library. Use AMReX class and function names where you are confident, such as "
+    "MultiFab, MFIter, Array4, Box, ParallelFor, ParmParse, FillBoundary. "
+    "Output only the query on one line, at most 25 words. Do not write code."
+)
+
+MODES = ["plain", "rewritten", "plain + rewritten"]
 
 
-def header_names(src_dir="amrex/Src"):
-    root = Path(src_dir)
-    if not root.exists():
-        return set()
-    names = set()
-    for ext in ("*.H", "*.h", "*.hpp"):
-        for path in root.rglob(ext):
-            names.add(path.name)
-    return names
+def rewrite(model, question):
+    try:
+        r = requests.post(
+            OLLAMA + "/api/chat",
+            json={
+                "model": model,
+                "stream": False,
+                "messages": [
+                    {"role": "system", "content": REWRITE_SYSTEM},
+                    {"role": "user", "content": question},
+                ],
+                "options": {"temperature": 0, "num_predict": 80},
+            },
+            timeout=180,
+        )
+        if r.status_code != 200:
+            return question
+        text = r.json()["message"]["content"].strip().splitlines()
+        return text[0].strip().strip("`\"'") if text else question
+    except requests.exceptions.Timeout:
+        return question
 
 
-def missing_includes(answer, known):
-    if not known:
-        return []
-    missing = []
-    for name in re.findall(r'#\s*include\s*[<"]([^>"]+)[>"]', answer):
-        base = name.split("/")[-1]
-        if base.startswith("AMReX") and base not in known and base not in missing:
-            missing.append(base)
-    return missing
+def is_hit(hit, expected):
+    """Source chunks: expected word in name or file. Docs chunks: word in the text."""
+    meta = hit["meta"]
+    if meta.get("doc_type") == "docs":
+        label = hit["text"].lower()
+    else:
+        label = (meta["symbol"] + " " + meta["file"]).lower()
+    return any(word.lower() in label for word in expected)
+
+
+def first_hit_rank(hits, expected):
+    for rank, hit in enumerate(hits, start=1):
+        if is_hit(hit, expected):
+            return rank
+    return None
+
+
+def short(hit):
+    m = hit["meta"]
+    return "%s | %s | %s" % (m.get("doc_type", "?"), m["symbol"], m["file"].split("/")[-1])
 
 
 def main():
@@ -58,51 +99,66 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="qwen2.5-coder:1.5b")
     ap.add_argument("--k", type=int, default=5)
-    ap.add_argument("--runs", type=int, default=1)
-    ap.add_argument("--out", default="results.md")
-    ap.add_argument("--amrex-src", default="amrex/Src")
+    ap.add_argument("--out", default="retrieval_results.md")
     args = ap.parse_args()
 
-    src_path = Path(args.amrex_src)
-    known = header_names(src_path)
-    if not known:
-        print(f"WARNING: no headers found in {src_path.resolve()} - the include check will be empty")
-    totals = {mode: [0, 0] for mode in MODES}  # runs, runs with an invented include
-
-    with open(args.out, "w", encoding="utf-8") as out:
-        out.write("# AMReX RAG benchmark\n\n")
-        out.write("Model: %s | k = %d | runs per mode: %d\n\n" % (args.model, args.k, args.runs))
-        for number, task in enumerate(TASKS, start=1):
-            out.write("## Task %d\n\n%s\n\n" % (number, task))
-            for mode in MODES:
-                for run in range(1, args.runs + 1):
-                    hits = retrieve(task, args.k) if mode == "with retrieval" else []
-                    started = time.time()
-                    answer = chat(args.model, build_user_message(task, hits))
-                    seconds = time.time() - started
-                    missing = missing_includes(answer, known)
-                    totals[mode][0] += 1
-                    if missing:
-                        totals[mode][1] += 1
-                    out.write("### %s (run %d, %.0f s)\n\n%s\n\n" % (mode, run, seconds, answer))
-                    if hits:
-                        out.write("Sources:\n\n")
-                        for hit in hits:
-                            m = hit["meta"]
-                            out.write("- %s lines %s-%s | %s | distance %.3f\n"
-                                      % (m["file"], m["start_line"], m["end_line"], m["symbol"], hit["distance"]))
-                        out.write("\n")
-                    out.write("Includes not found in amrex/Src: %s\n\n"
-                              % (", ".join(missing) if missing else "none"))
-                    out.flush()
-                    print("task %d/%d | %s | run %d | %.0f s" % (number, len(TASKS), mode, run, seconds))
-
-        out.write("## Summary\n\n| mode | runs | runs with an invented AMReX include |\n|---|---|---|\n")
+    score = {mode: 0 for mode in MODES}
+    all_ranks = {mode: [] for mode in MODES}
+    rows = []
+    for number, (question, expected) in enumerate(QUESTIONS, start=1):
+        rewritten = rewrite(args.model, question)
+        queries = {
+            "plain": question,
+            "rewritten": rewritten,
+            "plain + rewritten": question + " " + rewritten,
+        }
+        ranks = {}
+        top = []
         for mode in MODES:
-            out.write("| %s | %d | %d |\n" % (mode, totals[mode][0], totals[mode][1]))
-        out.write("\nThis table only checks include names. It does not check that the code compiles.\n")
+            hits = retrieve(queries[mode], args.k)
+            if mode == "plain":
+                top = [short(h) for h in hits]
+            rank = first_hit_rank(hits, expected)
+            ranks[mode] = rank
+            all_ranks[mode].append(rank)
+            if rank is not None:
+                score[mode] += 1
+        rows.append((number, question, expected, rewritten, ranks, top))
+        print("question %d/%d | plain %s | rewritten %s | both %s"
+              % (number, len(QUESTIONS),
+                 ranks["plain"] or "-", ranks["rewritten"] or "-", ranks["plain + rewritten"] or "-"))
 
-    print("done. results saved in:", args.out)
+    total = len(QUESTIONS)
+    with open(args.out, "w", encoding="utf-8") as out:
+        out.write("# Retrieval test (hit@%d)\n\nModel used to rewrite: %s\n\n" % (args.k, args.model))
+        out.write("## Summary\n\n| search | hit@1 | hit@3 | hit@%d | MRR |\n|---|---|---|---|---|\n" % args.k)
+        for mode in MODES:
+            rs = all_ranks[mode]
+            h1 = sum(1 for r in rs if r is not None and r <= 1)
+            h3 = sum(1 for r in rs if r is not None and r <= 3)
+            h5 = sum(1 for r in rs if r is not None and r <= args.k)
+            mrr = sum(1.0 / r for r in rs if r is not None) / total
+            out.write("| %s | %d / %d | %d / %d | %d / %d | %.3f |\n" % (mode, h1, total, h3, total, h5, total, mrr))
+        out.write("\n## Per question (number = position of the first correct result, - = not found)\n\n")
+        out.write("| # | question | expected | plain | rewritten | both |\n|---|---|---|---|---|---|\n")
+        for number, question, expected, rewritten, ranks, top in rows:
+            out.write("| %d | %s | %s | %s | %s | %s |\n"
+                      % (number, question, ", ".join(expected),
+                         ranks["plain"] or "-", ranks["rewritten"] or "-", ranks["plain + rewritten"] or "-"))
+        out.write("\n## Rewritten queries\n\n")
+        for number, question, expected, rewritten, ranks, top in rows:
+            out.write("%d. %s\n" % (number, rewritten))
+        out.write("\n## Top results for the plain query (doc_type | name | file)\n\n")
+        for number, question, expected, rewritten, ranks, top in rows:
+            out.write("%d. %s  (expected: %s)\n" % (number, question, ", ".join(expected)))
+            for rank, line in enumerate(top, start=1):
+                out.write("   %d. %s\n" % (rank, line))
+            out.write("\n")
+
+    print()
+    for mode in MODES:
+        print("%-18s %d / %d" % (mode, score[mode], total))
+    print("saved:", args.out)
 
 
 if __name__ == "__main__":
